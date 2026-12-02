@@ -1,4 +1,4 @@
-import { test } from 'node:test';
+import { before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   disconnectAction,
@@ -6,7 +6,14 @@ import {
   MAX_BACKOFF_MS,
   reconnectDelayMs
 } from '../../src/providers/whatsapp/disconnect-policy.js';
-import { enqueueTenantWrite } from '../../src/providers/whatsapp/postgres.auth.js';
+
+type PostgresAuthModule = typeof import('../../src/providers/whatsapp/postgres.auth.js');
+let enqueueTenantWrite: PostgresAuthModule['enqueueTenantWrite'];
+
+before(async () => {
+  process.env.ADMIN_MASTER_KEY ??= 'clave_de_pruebas_unitarias_de_mas_de_32_caracteres';
+  ({ enqueueTenantWrite } = await import('../../src/providers/whatsapp/postgres.auth.js'));
+});
 
 test('solo el cierre desde el teléfono (401) borra la sesión', () => {
   assert.equal(disconnectAction(401), 'cerrar-sesion');
@@ -56,4 +63,26 @@ test('enqueueTenantWrite serializa escrituras concurrentes del mismo tenant en o
   });
   await Promise.all([p1, p2, p3]);
   assert.deepEqual(order, ['first', 'second', 'third']);
+});
+
+test('enqueueTenantWrite aisla errores sin provocar unhandledRejection ni bloquear escrituras posteriores', async () => {
+  let unhandled = false;
+  const onUnhandled = () => {
+    unhandled = true;
+  };
+  process.on('unhandledRejection', onUnhandled);
+
+  try {
+    const failed = enqueueTenantWrite('tenant-err', async () => {
+      throw new Error('fallo simulado');
+    });
+    const next = enqueueTenantWrite('tenant-err', async () => 'ok');
+
+    await assert.rejects(failed, /fallo simulado/);
+    assert.equal(await next, 'ok');
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(unhandled, false);
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+  }
 });

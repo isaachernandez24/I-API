@@ -18,11 +18,13 @@ const writeQueues = new Map<string, Promise<unknown>>();
 export function enqueueTenantWrite<T>(tenantId: string, task: () => Promise<T>): Promise<T> {
   const previous = writeQueues.get(tenantId) ?? Promise.resolve();
   const next = previous.catch(() => undefined).then(task);
-  const tracked = next.finally(() => {
-    if (writeQueues.get(tenantId) === tracked) {
-      writeQueues.delete(tenantId);
-    }
-  });
+  const tracked = next
+    .catch(() => undefined)
+    .finally(() => {
+      if (writeQueues.get(tenantId) === tracked) {
+        writeQueues.delete(tenantId);
+      }
+    });
   writeQueues.set(tenantId, tracked);
   return next;
 }
@@ -35,19 +37,6 @@ export async function usePostgresAuthState(tenantId: string): Promise<{
 }> {
   const serialize = (data: unknown) => JSON.parse(JSON.stringify(data, BufferJSON.replacer));
 
-  const writeData = async (keyId: string, data: unknown) => {
-    const serialized = serialize(data);
-    const encrypted = encryptPayload(serialized);
-
-    await prisma.sessionCreds.upsert({
-      where: {
-        tenantId_channel_keyId: { tenantId, channel: 'WHATSAPP', keyId }
-      },
-      create: { tenantId, channel: 'WHATSAPP', keyId, data: encrypted as unknown as Prisma.InputJsonValue },
-      update: { data: encrypted as unknown as Prisma.InputJsonValue }
-    });
-  };
-
   const readData = async (keyId: string) => {
     const row = await prisma.sessionCreds.findUnique({
       where: {
@@ -58,6 +47,10 @@ export async function usePostgresAuthState(tenantId: string): Promise<{
     const decrypted = decryptPayload(row.data);
     return JSON.parse(JSON.stringify(decrypted), BufferJSON.reviver);
   };
+
+  // Esperar escrituras pendientes del tenant antes de cargar creds en reconexiones rápidas
+  const pendingWrites = writeQueues.get(tenantId);
+  if (pendingWrites) await pendingWrites;
 
   const creds: AuthenticationCreds = (await readData('creds')) || initAuthCreds();
 

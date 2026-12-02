@@ -11,7 +11,7 @@ import QRCode from 'qrcode';
 import { env } from '../../config/env.js';
 import { prisma } from '../../config/prisma.js';
 import { IMessageProvider, SendMessageOptions } from '../provider.interface.js';
-import { usePostgresAuthState } from './postgres.auth.js';
+import { enqueueTenantWrite, usePostgresAuthState } from './postgres.auth.js';
 import {
   ALERT_AFTER_RECONNECT_ATTEMPTS,
   disconnectAction,
@@ -31,7 +31,6 @@ interface InstanceSession {
   phoneNumber?: string;
   reconnectAttempts: number;
   reconnectAlertSent: boolean;
-  stoppedByPolicy: boolean;
   reconnectTimer?: NodeJS.Timeout;
 }
 
@@ -120,7 +119,9 @@ export class WhatsAppAdapter implements IMessageProvider {
       }
     }
 
-    await prisma.sessionCreds.deleteMany({ where: { tenantId, channel: 'WHATSAPP' } });
+    await enqueueTenantWrite(tenantId, async () => {
+      await prisma.sessionCreds.deleteMany({ where: { tenantId, channel: 'WHATSAPP' } });
+    });
     console.log(`[WhatsApp:${tenantId}] Sesión desvinculada y credenciales eliminadas`);
     return { status: 'DISCONNECTED' };
   }
@@ -212,8 +213,7 @@ export class WhatsAppAdapter implements IMessageProvider {
       status: 'CONNECTING',
       phoneNumber: existing?.phoneNumber,
       reconnectAttempts: existing?.reconnectAttempts || 0,
-      reconnectAlertSent: existing?.reconnectAlertSent || false,
-      stoppedByPolicy: false
+      reconnectAlertSent: existing?.reconnectAlertSent || false
     };
     this.sessions.set(tenantId, instanceState);
 
@@ -338,7 +338,6 @@ export class WhatsAppAdapter implements IMessageProvider {
           instanceState.pairingCode = undefined;
           instanceState.reconnectAttempts = 0;
           instanceState.reconnectAlertSent = false;
-          instanceState.stoppedByPolicy = false;
           instanceState.phoneNumber = sock.user?.id.split(':')[0];
           console.log(`[WhatsApp:${tenantId}] Sesión CONECTADA (${instanceState.phoneNumber})`);
           finish({ status: 'CONNECTED' });
@@ -350,7 +349,14 @@ export class WhatsAppAdapter implements IMessageProvider {
             | undefined;
           const statusCode = disconnectErr?.output?.statusCode;
           const action = disconnectAction(statusCode);
-          const extraData = disconnectErr?.data ? ` | data=${JSON.stringify(disconnectErr.data)}` : '';
+          let extraData = '';
+          if (disconnectErr?.data !== undefined) {
+            try {
+              extraData = ` | data=${JSON.stringify(disconnectErr.data)}`;
+            } catch {
+              extraData = ` | data=${String(disconnectErr.data)}`;
+            }
+          }
           // Todo cierre queda en el registro con código, motivo y detalle de Baileys
           console.warn(
             `[WhatsApp:${tenantId}] Conexión cerrada (code: ${statusCode ?? '-'}, ${disconnectReasonName(statusCode)}, registered=${Boolean(state.creds.registered)}): ${action}${
@@ -376,7 +382,6 @@ export class WhatsAppAdapter implements IMessageProvider {
           // 2. Número restringido (403) o sesión reemplazada en otro lugar (440) -> NO reconectar en bucle
           if (action === 'detener') {
             instanceState.status = 'DISCONNECTED';
-            instanceState.stoppedByPolicy = true;
             await telegramAdapter.sendAdminAlert(
               `🚨 [I-API] Reconexión detenida para proyecto ${tenantId} (code: ${statusCode} - ${
                 statusCode === DisconnectReason.forbidden ? 'Forbidden/Restringido' : 'Connection Replaced'
