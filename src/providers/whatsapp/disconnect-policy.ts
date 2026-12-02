@@ -9,6 +9,9 @@ import { DisconnectReason } from '@whiskeysockets/baileys';
 //   por un error que suele ser pasajero.
 export type DisconnectAction = 'cerrar-sesion' | 'detener' | 'reiniciar' | 'reconectar';
 
+export const MAX_BACKOFF_MS = 300_000; // 5 minutos
+export const ALERT_AFTER_RECONNECT_ATTEMPTS = 12;
+
 export function disconnectAction(statusCode: number | undefined): DisconnectAction {
   if (statusCode === DisconnectReason.loggedOut) return 'cerrar-sesion';
   if (statusCode === DisconnectReason.forbidden || statusCode === DisconnectReason.connectionReplaced) {
@@ -16,6 +19,17 @@ export function disconnectAction(statusCode: number | undefined): DisconnectActi
   }
   if (statusCode === DisconnectReason.restartRequired) return 'reiniciar';
   return 'reconectar';
+}
+
+/**
+ * Espera antes del siguiente intento de reconexión:
+ * 4s, 8s, 16s, 32s, 64s, 128s, 256s y luego 5 min constantes (sin rendirse para siempre
+ * ante caídas temporales de red o del servidor mientras las credenciales sigan vigentes).
+ */
+export function reconnectDelayMs(attempt: number): number {
+  const safeAttempt = Math.max(1, Math.trunc(attempt));
+  const exp = Math.min(safeAttempt - 1, 10);
+  return Math.min(4_000 * Math.pow(2, exp), MAX_BACKOFF_MS);
 }
 
 const REASON_NAMES: Record<number, string> = {
