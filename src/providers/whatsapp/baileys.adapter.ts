@@ -1,8 +1,10 @@
 import makeWASocket, {
+  Browsers,
   DisconnectReason,
   fetchLatestBaileysVersion,
   makeCacheableSignalKeyStore,
-  WASocket
+  WASocket,
+  WAVersion
 } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import QRCode from 'qrcode';
@@ -10,6 +12,12 @@ import { env } from '../../config/env.js';
 import { prisma } from '../../config/prisma.js';
 import { IMessageProvider, SendMessageOptions } from '../provider.interface.js';
 import { usePostgresAuthState } from './postgres.auth.js';
+import {
+  ALERT_AFTER_RECONNECT_ATTEMPTS,
+  disconnectAction,
+  disconnectReasonName,
+  reconnectDelayMs
+} from './disconnect-policy.js';
 import { telegramAdapter } from '../telegram/telegram.adapter.js';
 import { formatMessageContent } from '../../utils/message-format.js';
 import { fetchSafeMedia } from '../../utils/safe-url.js';
@@ -22,25 +30,50 @@ interface InstanceSession {
   pairingCode?: string;
   phoneNumber?: string;
   reconnectAttempts: number;
+  reconnectAlertSent: boolean;
+  stoppedByPolicy: boolean;
   reconnectTimer?: NodeJS.Timeout;
 }
 
 const logger = pino({ level: 'silent' }) as unknown as NonNullable<
   Parameters<typeof makeWASocket>[0]['logger']
 >;
-const MAX_RECONNECT_ATTEMPTS = 12;
+
+const VERSION_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 horas
 
 const randomInt = (min: number, max: number): number =>
   Math.floor(Math.random() * (max - min + 1)) + min;
 
 type ConnectResult = { status: string; qrBase64?: string; pairingCode?: string };
 
-// Motor de WhatsApp Multi-Instancia con reconexión inteligente (backoff exponencial) y soporte QR / Pairing Code
+// Motor de WhatsApp Multi-Instancia con reconexión resiliente, keep-alive y soporte QR / Pairing Code
 export class WhatsAppAdapter implements IMessageProvider {
   private sessions = new Map<string, InstanceSession>();
   // Conexiones en curso por proyecto: las peticiones simultáneas comparten la misma en lugar de abrir otro socket
   private connecting = new Map<string, Promise<ConnectResult>>();
   private shuttingDown = false;
+  private cachedVersion: { version: WAVersion; fetchedAt: number } | null = null;
+
+  /**
+   * Consulta la última versión de WhatsApp Web con caché (6h) y fallback seguro.
+   * Si GitHub o WhatsApp Web no responden durante una reconexión, nunca aborta el intento.
+   */
+  private async resolveWaVersion(): Promise<WAVersion | undefined> {
+    if (this.cachedVersion && Date.now() - this.cachedVersion.fetchedAt < VERSION_CACHE_TTL_MS) {
+      return this.cachedVersion.version;
+    }
+    try {
+      const { version } = await fetchLatestBaileysVersion();
+      this.cachedVersion = { version, fetchedAt: Date.now() };
+      return version;
+    } catch (err) {
+      console.warn(
+        '[WhatsApp] No se pudo consultar la última versión de WA Web; usando caché/versión integrada:',
+        err instanceof Error ? err.message : String(err)
+      );
+      return this.cachedVersion?.version;
+    }
+  }
 
   // Inicia o recupera una sesión de WhatsApp para un proyecto (Tenant) sin duplicar sockets
   connectInstance(tenantId: string, phoneForPairingCode?: string, forceNewSocket = false): Promise<ConnectResult> {
@@ -150,17 +183,23 @@ export class WhatsAppAdapter implements IMessageProvider {
     }
 
     const { state, saveCreds, clearSession } = await usePostgresAuthState(tenantId);
-    const { version } = await fetchLatestBaileysVersion();
+    const version = await this.resolveWaVersion();
 
     const sock = makeWASocket({
-      version,
+      ...(version ? { version } : {}),
       logger,
       printQRInTerminal: false,
       auth: {
         creds: state.creds,
         keys: makeCacheableSignalKeyStore(state.keys, logger)
       },
-      browser: ['I-API Gateway', 'Chrome', '122.0.0'],
+      // Identificador estándar de Baileys (un nombre/versión inventados aceleran cierres 401/403)
+      browser: Browsers.ubuntu('Chrome'),
+      keepAliveIntervalMs: 25_000,
+      connectTimeoutMs: 60_000,
+      defaultQueryTimeoutMs: 60_000,
+      retryRequestDelayMs: 500,
+      emitOwnEvents: false,
       syncFullHistory: false,
       markOnlineOnConnect: false,
       shouldIgnoreJid: (jid) => jid.endsWith('@broadcast') || jid.endsWith('@g.us'),
@@ -171,15 +210,25 @@ export class WhatsAppAdapter implements IMessageProvider {
     const instanceState: InstanceSession = {
       socket: sock,
       status: 'CONNECTING',
-      reconnectAttempts: existing?.reconnectAttempts || 0
+      phoneNumber: existing?.phoneNumber,
+      reconnectAttempts: existing?.reconnectAttempts || 0,
+      reconnectAlertSent: existing?.reconnectAlertSent || false,
+      stoppedByPolicy: false
     };
     this.sessions.set(tenantId, instanceState);
 
-    sock.ev.on('creds.update', saveCreds);
+    const isCurrentSession = () => this.sessions.get(tenantId) === instanceState && !this.shuttingDown;
+
+    sock.ev.on('creds.update', () => {
+      if (!isCurrentSession()) return;
+      saveCreds().catch((err) => {
+        console.error(`[WhatsApp:${tenantId}] Error guardando credenciales:`, err);
+      });
+    });
 
     // Escucha de mensajes entrantes con webhook y auto-lectura opcional
     sock.ev.on('messages.upsert', async ({ messages, type }) => {
-      if (type !== 'notify') return;
+      if (!isCurrentSession() || type !== 'notify') return;
       for (const msg of messages) {
         if (!msg.key.fromMe && msg.key.remoteJid && msg.key.remoteJid !== 'status@broadcast') {
           const text =
@@ -205,6 +254,7 @@ export class WhatsAppAdapter implements IMessageProvider {
           if (env.autoReadMessages) {
             const readDelayMs = randomInt(3000, 8000);
             setTimeout(async () => {
+              if (!isCurrentSession()) return;
               try {
                 await sock.readMessages([msg.key]);
               } catch {
@@ -218,6 +268,7 @@ export class WhatsAppAdapter implements IMessageProvider {
 
     // Escucha de actualizaciones de estado (entrega, lectura, fallo)
     sock.ev.on('messages.update', async (updates) => {
+      if (!isCurrentSession()) return;
       for (const update of updates) {
         if (!update.key.remoteJid || update.key.remoteJid === 'status@broadcast') continue;
         const statusMap: Record<number, string> = {
@@ -256,6 +307,9 @@ export class WhatsAppAdapter implements IMessageProvider {
       };
 
       sock.ev.on('connection.update', async (update) => {
+        // Ignorar eventos tardíos de sockets obsoletos ya reemplazados
+        if (!isCurrentSession()) return;
+
         const { connection, lastDisconnect, qr } = update;
 
         if (qr) {
@@ -283,36 +337,46 @@ export class WhatsAppAdapter implements IMessageProvider {
           instanceState.qrBase64 = undefined;
           instanceState.pairingCode = undefined;
           instanceState.reconnectAttempts = 0;
+          instanceState.reconnectAlertSent = false;
+          instanceState.stoppedByPolicy = false;
           instanceState.phoneNumber = sock.user?.id.split(':')[0];
           console.log(`[WhatsApp:${tenantId}] Sesión CONECTADA (${instanceState.phoneNumber})`);
           finish({ status: 'CONNECTED' });
         }
 
         if (connection === 'close') {
-          const statusCode = (lastDisconnect?.error as { output?: { statusCode?: number } })?.output?.statusCode;
+          const disconnectErr = lastDisconnect?.error as
+            | { output?: { statusCode?: number; payload?: unknown }; data?: unknown; message?: string }
+            | undefined;
+          const statusCode = disconnectErr?.output?.statusCode;
+          const action = disconnectAction(statusCode);
+          const extraData = disconnectErr?.data ? ` | data=${JSON.stringify(disconnectErr.data)}` : '';
+          // Todo cierre queda en el registro con código, motivo y detalle de Baileys
+          console.warn(
+            `[WhatsApp:${tenantId}] Conexión cerrada (code: ${statusCode ?? '-'}, ${disconnectReasonName(statusCode)}, registered=${Boolean(state.creds.registered)}): ${action}${
+              disconnectErr?.message ? ` | ${disconnectErr.message}` : ''
+            }${extraData}`
+          );
 
-          // 1. Cierre de sesión explícito o sesión corrupta -> limpiar credenciales y alertar
-          if (
-            statusCode === DisconnectReason.loggedOut ||
-            statusCode === DisconnectReason.badSession ||
-            statusCode === DisconnectReason.multideviceMismatch
-          ) {
+          // 1. El teléfono quitó el dispositivo (401) -> las credenciales ya no sirven: limpiar y alertar
+          if (action === 'cerrar-sesion') {
             instanceState.status = 'DISCONNECTED';
             this.sessions.delete(tenantId);
             await clearSession();
-            await telegramAdapter.sendAdminAlert(
-              `⚠️ [I-API] Sesión de WhatsApp (${tenantId}) cerrada o corrupta (code: ${statusCode}). Requiere revinculación.`
-            );
+            console.warn(`[WhatsApp:${tenantId}] Credenciales eliminadas: hay que vincular el número de nuevo`);
+            if (state.creds.registered) {
+              await telegramAdapter.sendAdminAlert(
+                `⚠️ [I-API] Sesión de WhatsApp (${tenantId}) cerrada desde el teléfono (code: ${statusCode}). Requiere revinculación.`
+              );
+            }
             finish({ status: 'DISCONNECTED' });
             return;
           }
 
           // 2. Número restringido (403) o sesión reemplazada en otro lugar (440) -> NO reconectar en bucle
-          if (
-            statusCode === DisconnectReason.forbidden ||
-            statusCode === DisconnectReason.connectionReplaced
-          ) {
+          if (action === 'detener') {
             instanceState.status = 'DISCONNECTED';
+            instanceState.stoppedByPolicy = true;
             await telegramAdapter.sendAdminAlert(
               `🚨 [I-API] Reconexión detenida para proyecto ${tenantId} (code: ${statusCode} - ${
                 statusCode === DisconnectReason.forbidden ? 'Forbidden/Restringido' : 'Connection Replaced'
@@ -323,9 +387,11 @@ export class WhatsAppAdapter implements IMessageProvider {
           }
 
           // 3. Reinicio requerido por WhatsApp tras emparejar (515) -> reconexión inmediata
-          if (statusCode === DisconnectReason.restartRequired) {
+          if (action === 'reiniciar') {
+            instanceState.status = 'CONNECTING';
             console.log(`[WhatsApp:${tenantId}] Reinicio requerido tras vinculación (515), reconectando...`);
             instanceState.reconnectTimer = setTimeout(() => {
+              if (!isCurrentSession()) return;
               this.connectInstance(tenantId, undefined, true).catch((e) =>
                 console.error(`[WhatsApp:${tenantId}] Fallo en reconexión 515:`, e)
               );
@@ -333,23 +399,32 @@ export class WhatsAppAdapter implements IMessageProvider {
             return;
           }
 
-          // 4. Errores de red transitorios -> Backoff exponencial (4s, 8s, 16s... máx 5 min) con límite de intentos
+          // 4. Cualquier otro corte (red, 408, 428, 500, 411, 503...) -> pasar a CONNECTING y reintentar
+          // con backoff exponencial hasta tope de 5 min. Nunca rendirse para siempre mientras las
+          // credenciales sigan en PostgreSQL (solo avisar una vez al llegar a 12 intentos).
+          instanceState.status = 'CONNECTING';
           instanceState.reconnectAttempts += 1;
-          if (instanceState.reconnectAttempts > MAX_RECONNECT_ATTEMPTS) {
-            instanceState.status = 'DISCONNECTED';
-            await telegramAdapter.sendAdminAlert(
-              `⚠️ [I-API] Se alcanzó el límite de ${MAX_RECONNECT_ATTEMPTS} intentos de reconexión para ${tenantId} (último code: ${statusCode}).`
+
+          if (
+            instanceState.reconnectAttempts >= ALERT_AFTER_RECONNECT_ATTEMPTS &&
+            !instanceState.reconnectAlertSent
+          ) {
+            instanceState.reconnectAlertSent = true;
+            console.warn(
+              `[WhatsApp:${tenantId}] ${instanceState.reconnectAttempts} intentos fallidos seguidos (último code: ${statusCode ?? '-'}); continuará reintentando cada 5 min.`
             );
-            finish({ status: 'DISCONNECTED' });
-            return;
+            await telegramAdapter.sendAdminAlert(
+              `⚠️ [I-API] ${instanceState.reconnectAttempts} intentos de reconexión fallidos para ${tenantId} (último code: ${statusCode}). Seguirá reintentando cada 5 min sin borrar las credenciales.`
+            );
           }
 
-          const backoffMs = Math.min(4000 * Math.pow(2, instanceState.reconnectAttempts - 1), 300000);
+          const backoffMs = reconnectDelayMs(instanceState.reconnectAttempts);
           console.log(
-            `[WhatsApp:${tenantId}] Reconectando en ${Math.round(backoffMs / 1000)}s (intento ${instanceState.reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS}, code: ${statusCode})...`
+            `[WhatsApp:${tenantId}] Reconectando en ${Math.round(backoffMs / 1000)}s (intento ${instanceState.reconnectAttempts}, code: ${statusCode ?? '-'})...`
           );
 
           instanceState.reconnectTimer = setTimeout(() => {
+            if (!isCurrentSession()) return;
             this.connectInstance(tenantId, undefined, true).catch((e) =>
               console.error(`[WhatsApp:${tenantId}] Fallo en reconexión:`, e)
             );
@@ -385,6 +460,19 @@ export class WhatsAppAdapter implements IMessageProvider {
   async getStatus(tenantId: string): Promise<{ status: string; details?: Record<string, unknown> }> {
     const session = this.sessions.get(tenantId);
     if (!session) {
+      // Auto-recuperación: si hay credenciales en BD pero no sesión en memoria, iniciar reconexión
+      if (!this.shuttingDown && !this.connecting.has(tenantId)) {
+        const hasCreds = await prisma.sessionCreds.findUnique({
+          where: { tenantId_channel_keyId: { tenantId, channel: 'WHATSAPP', keyId: 'creds' } },
+          select: { keyId: true }
+        });
+        if (hasCreds) {
+          this.connectInstance(tenantId).catch((err) =>
+            console.error(`[WhatsApp:${tenantId}] Error en auto-recuperación:`, err)
+          );
+          return { status: 'CONNECTING' };
+        }
+      }
       return { status: 'DISCONNECTED' };
     }
     return {
@@ -404,7 +492,7 @@ export class WhatsAppAdapter implements IMessageProvider {
     return fetchSafeMedia(mediaUrl);
   }
 
-  // Envía mensaje o documento con tiempo de escritura proporcional
+  // Envía mensaje o documento con comportamiento discreto (sin presenceSubscribe masivo)
   async send(options: SendMessageOptions): Promise<{ externalId?: string }> {
     const { messageId, tenantId, recipient, type, payload } = options;
     const session = this.sessions.get(tenantId);
@@ -415,29 +503,27 @@ export class WhatsAppAdapter implements IMessageProvider {
 
     const cleanNumber = recipient.replace(/\D/g, '');
     const jid = recipient.includes('@') ? recipient : `${cleanNumber}@s.whatsapp.net`;
-    await session.socket.presenceSubscribe(jid).catch(() => {});
-
     const shouldHumanize = payload.humanize ?? env.humanizeMessages;
 
     if (type === 'TEXT') {
       const finalText = formatMessageContent(payload.text, shouldHumanize, messageId);
-      // Calcula tiempo de escritura humano (~50ms por carácter, acotado por FAST_TYPING_MIN_MS y FAST_TYPING_MAX_MS)
-      const baseTypingMs = Math.min(
-        Math.max(finalText.length * 50, env.fastTypingMinMs),
-        env.fastTypingMaxMs
-      );
-      const typingMs = baseTypingMs + randomInt(200, 1100);
-
-      await session.socket.sendPresenceUpdate('composing', jid);
-      await new Promise((r) => setTimeout(r, typingMs));
-      await session.socket.sendPresenceUpdate('paused', jid);
+      if (shouldHumanize) {
+        const baseTypingMs = Math.min(
+          Math.max(finalText.length * 50, env.fastTypingMinMs),
+          env.fastTypingMaxMs
+        );
+        const typingMs = baseTypingMs + randomInt(200, 1100);
+        await session.socket.sendPresenceUpdate('composing', jid).catch(() => {});
+        await new Promise((r) => setTimeout(r, typingMs));
+        await session.socket.sendPresenceUpdate('paused', jid).catch(() => {});
+      }
 
       const sent = await session.socket.sendMessage(jid, { text: finalText });
       return { externalId: sent?.key.id || undefined };
     }
 
-    // Para archivos (PDF/Imagen): pausa corta de adjuntado sin fingir escritura larga
-    await new Promise((r) => setTimeout(r, randomInt(1200, 2400)));
+    // Para archivos (PDF/Imagen): pausa corta de adjuntado sin suscribirse a presencia de desconocidos
+    await new Promise((r) => setTimeout(r, randomInt(800, 1800)));
     const finalCaption =
       payload.caption || payload.text
         ? formatMessageContent(payload.caption || payload.text, shouldHumanize, messageId)
