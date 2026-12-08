@@ -238,13 +238,14 @@ export class WhatsAppAdapter implements IMessageProvider {
             msg.message?.documentMessage?.caption ||
             '';
 
+          const keyExt = msg.key as typeof msg.key & { remoteJidAlt?: string };
           dispatchWebhook({
             event: 'message.received',
             tenantId,
             timestamp: new Date().toISOString(),
             data: {
               externalId: msg.key.id,
-              from: msg.key.remoteJid,
+              from: keyExt.remoteJidAlt || msg.key.remoteJid,
               pushName: msg.pushName,
               text,
               messageTimestamp: msg.messageTimestamp
