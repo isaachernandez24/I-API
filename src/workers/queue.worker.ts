@@ -374,8 +374,20 @@ export class QueueWorker {
         }
       });
 
+      const errObj = error as Error & {
+        output?: { statusCode?: number; payload?: unknown };
+        data?: unknown;
+      };
+      const detalleExtra = [
+        errObj.output?.statusCode ? `status=${errObj.output.statusCode}` : '',
+        errObj.data ? `data=${JSON.stringify(errObj.data).slice(0, 300)}` : '',
+        errObj.stack ? `stack=${errObj.stack.split('\n').slice(0, 4).join(' | ')}` : ''
+      ]
+        .filter(Boolean)
+        .join(' | ');
+
       console.warn(
-        `[QueueWorker:WhatsApp] Fallo en mensaje ${msg.id} (intento ${msg.attempts}/3): ${errMsg}`
+        `[QueueWorker:WhatsApp] Fallo en mensaje ${msg.id} (intento ${msg.attempts}/3): ${errMsg}${detalleExtra ? ` (${detalleExtra})` : ''}`
       );
     }
   }
