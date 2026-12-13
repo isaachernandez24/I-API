@@ -36,6 +36,8 @@ test('515 reinicia y los cortes de red o sin código reconectan', () => {
 
 test('el motivo del cierre se describe para el registro', () => {
   assert.equal(disconnectReasonName(500), 'sesión dañada');
+  assert.equal(disconnectReasonName(405), 'versión de WhatsApp Web desactualizada');
+  assert.equal(disconnectAction(405), 'reconectar');
   assert.equal(disconnectReasonName(undefined), 'sin código');
   assert.equal(disconnectReasonName(999), 'desconocido');
 });

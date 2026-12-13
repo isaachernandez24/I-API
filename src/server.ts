@@ -30,7 +30,8 @@ const app = Fastify({
 app.get('/health', async () => ({
   status: 200,
   service: 'I-API Omnicanal Gateway',
-  uptime: process.uptime()
+  uptime: process.uptime(),
+  whatsapp: whatsappAdapter.getHealthMeta()
 }));
 
 // Crea un proyecto inicial con llave aleatoria en el primer arranque (o rota la llave insegura por defecto si existía)

@@ -11,6 +11,7 @@ export type DisconnectAction = 'cerrar-sesion' | 'detener' | 'reiniciar' | 'reco
 
 export const MAX_BACKOFF_MS = 300_000; // 5 minutos
 export const ALERT_AFTER_RECONNECT_ATTEMPTS = 12;
+export const VERSION_OUTDATED_CODE = 405;
 
 export function disconnectAction(statusCode: number | undefined): DisconnectAction {
   if (statusCode === DisconnectReason.loggedOut) return 'cerrar-sesion';
@@ -41,7 +42,9 @@ const REASON_NAMES: Record<number, string> = {
   [DisconnectReason.restartRequired]: 'reinicio requerido',
   [DisconnectReason.connectionClosed]: 'conexión cerrada',
   [DisconnectReason.connectionLost]: 'conexión perdida o tiempo agotado',
-  [DisconnectReason.unavailableService]: 'servicio no disponible'
+  [DisconnectReason.unavailableService]: 'servicio no disponible',
+  [VERSION_OUTDATED_CODE]: 'versión de WhatsApp Web desactualizada',
+  426: 'actualización requerida por WhatsApp Web'
 };
 
 export function disconnectReasonName(statusCode: number | undefined): string {

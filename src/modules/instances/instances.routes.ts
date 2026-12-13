@@ -11,6 +11,7 @@ import {
 } from '../../middlewares/auth.middleware.js';
 import { encryptPayload } from '../../utils/crypto.js';
 import { whatsappAdapter } from '../../providers/whatsapp/baileys.adapter.js';
+import { parseWaVersion } from '../../providers/whatsapp/wa-version.js';
 import { telegramAdapter } from '../../providers/telegram/telegram.adapter.js';
 
 function escapeHtml(str: string): string {
@@ -104,6 +105,77 @@ export async function instanceRoutes(app: FastifyInstance): Promise<void> {
       channels: { whatsapp, telegram }
     });
   });
+
+  // 3b. Consultar versión activa vs versión oficial de WhatsApp Web para el proyecto
+  app.get('/api/v1/instances/version', { preHandler: [requireApiKey] }, async (request, reply) => {
+    const query = request.query as { fresh?: string };
+    const forceRefresh = query?.fresh === 'true' || query?.fresh === '1';
+    const data = await whatsappAdapter.getVersionInfo(request.tenant!.id, forceRefresh);
+
+    return reply.code(200).send({
+      status: 200,
+      success: true,
+      project: request.tenant!.name,
+      data
+    });
+  });
+
+  // 3c. Actualizar la versión de WhatsApp Web de este proyecto y reconectar sin borrar credenciales
+  app.post(
+    '/api/v1/instances/refresh-version',
+    { preHandler: [requireApiKey] },
+    async (request, reply) => {
+      const body = (request.body as { version?: string | number[] } | undefined) ?? {};
+      let parsedVersion = null;
+      if (body.version !== undefined && body.version !== null && body.version !== '') {
+        parsedVersion = parseWaVersion(body.version);
+        if (!parsedVersion) {
+          return reply.code(400).send({
+            status: 400,
+            success: false,
+            message: 'Formato de versión inválido. Use "2.3000.xxxxxxxxxx" o [2, 3000, xxxxxxxxxx].'
+          });
+        }
+      }
+
+      const data = await whatsappAdapter.refreshVersion(request.tenant!.id, parsedVersion);
+      return reply.code(200).send({
+        status: 200,
+        success: true,
+        project: request.tenant!.name,
+        message: 'Versión de WhatsApp Web actualizada sin perder la sesión',
+        data
+      });
+    }
+  );
+
+  // 3d. Actualizar la versión de WhatsApp Web en todas las sesiones del servidor (Requiere x-admin-key)
+  app.post(
+    '/api/v1/admin/refresh-version',
+    { preHandler: [requireAdminKey] },
+    async (request, reply) => {
+      const body = (request.body as { version?: string | number[] } | undefined) ?? {};
+      let parsedVersion = null;
+      if (body.version !== undefined && body.version !== null && body.version !== '') {
+        parsedVersion = parseWaVersion(body.version);
+        if (!parsedVersion) {
+          return reply.code(400).send({
+            status: 400,
+            success: false,
+            message: 'Formato de versión inválido. Use "2.3000.xxxxxxxxxx" o [2, 3000, xxxxxxxxxx].'
+          });
+        }
+      }
+
+      const data = await whatsappAdapter.refreshAllVersions(parsedVersion);
+      return reply.code(200).send({
+        status: 200,
+        success: true,
+        message: `Versión de WhatsApp Web actualizada (${data.waVersion}) en ${data.refreshedCount} sesión(es)`,
+        data
+      });
+    }
+  );
 
   // 4. Vista rápida en navegador para escanear el QR usando token temporal firmado
   app.get('/api/v1/instances/qr', async (request, reply) => {

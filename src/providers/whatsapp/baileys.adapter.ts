@@ -1,7 +1,6 @@
 import makeWASocket, {
   Browsers,
   DisconnectReason,
-  fetchLatestBaileysVersion,
   makeCacheableSignalKeyStore,
   WASocket,
   WAVersion
@@ -18,6 +17,15 @@ import {
   disconnectReasonName,
   reconnectDelayMs
 } from './disconnect-policy.js';
+import {
+  compareWaVersions,
+  fetchLiveWaVersion,
+  formatWaVersion,
+  getInstalledBaileysVersion,
+  isVersionOutdatedCode,
+  ResolvedWaVersion,
+  WaVersionSource
+} from './wa-version.js';
 import { telegramAdapter } from '../telegram/telegram.adapter.js';
 import { formatMessageContent } from '../../utils/message-format.js';
 import { fetchSafeMedia } from '../../utils/safe-url.js';
@@ -29,6 +37,12 @@ interface InstanceSession {
   qrBase64?: string;
   pairingCode?: string;
   phoneNumber?: string;
+  waVersion?: WAVersion;
+  versionSource?: WaVersionSource;
+  versionUpdatedAt?: string;
+  versionOutdated: boolean;
+  lastDisconnectCode?: number;
+  lastDisconnectReason?: string;
   reconnectAttempts: number;
   reconnectAlertSent: boolean;
   reconnectTimer?: NodeJS.Timeout;
@@ -38,12 +52,23 @@ const logger = pino({ level: 'silent' }) as unknown as NonNullable<
   Parameters<typeof makeWASocket>[0]['logger']
 >;
 
-const VERSION_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 horas
+const VERSION_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutos
 
 const randomInt = (min: number, max: number): number =>
   Math.floor(Math.random() * (max - min + 1)) + min;
 
 type ConnectResult = { status: string; qrBase64?: string; pairingCode?: string };
+
+export interface RefreshVersionResult {
+  status: string;
+  reconnected: boolean;
+  previousVersion?: string;
+  waVersion: string;
+  latestWaVersion: string;
+  versionSource: WaVersionSource;
+  baileysVersion: string;
+  versionUpdatedAt: string;
+}
 
 // Motor de WhatsApp Multi-Instancia con reconexión resiliente, keep-alive y soporte QR / Pairing Code
 export class WhatsAppAdapter implements IMessageProvider {
@@ -51,27 +76,55 @@ export class WhatsAppAdapter implements IMessageProvider {
   // Conexiones en curso por proyecto: las peticiones simultáneas comparten la misma en lugar de abrir otro socket
   private connecting = new Map<string, Promise<ConnectResult>>();
   private shuttingDown = false;
-  private cachedVersion: { version: WAVersion; fetchedAt: number } | null = null;
+  private cachedVersion: { resolved: ResolvedWaVersion; fetchedAtMs: number } | null = null;
+  private versionOverride: WAVersion | null = null;
 
   /**
-   * Consulta la última versión de WhatsApp Web con caché (6h) y fallback seguro.
-   * Si GitHub o WhatsApp Web no responden durante una reconexión, nunca aborta el intento.
+   * Consulta la última versión viva de WhatsApp Web (web.whatsapp.com/sw.js -> fallback Baileys GitHub).
+   * Con caché de 30 min para detectar actualizaciones sin saturar a Meta y fallback seguro ante caídas de red.
    */
-  private async resolveWaVersion(): Promise<WAVersion | undefined> {
-    if (this.cachedVersion && Date.now() - this.cachedVersion.fetchedAt < VERSION_CACHE_TTL_MS) {
-      return this.cachedVersion.version;
+  async resolveWaVersion(forceRefresh = false): Promise<ResolvedWaVersion> {
+    if (this.versionOverride && !forceRefresh) {
+      return {
+        version: this.versionOverride,
+        formatted: formatWaVersion(this.versionOverride)!,
+        source: 'override',
+        isLatest: true,
+        fetchedAt: new Date().toISOString()
+      };
     }
-    try {
-      const { version } = await fetchLatestBaileysVersion();
-      this.cachedVersion = { version, fetchedAt: Date.now() };
-      return version;
-    } catch (err) {
-      console.warn(
-        '[WhatsApp] No se pudo consultar la última versión de WA Web; usando caché/versión integrada:',
-        err instanceof Error ? err.message : String(err)
-      );
-      return this.cachedVersion?.version;
+
+    if (
+      !forceRefresh &&
+      this.cachedVersion &&
+      Date.now() - this.cachedVersion.fetchedAtMs < VERSION_CACHE_TTL_MS
+    ) {
+      return this.cachedVersion.resolved;
     }
+
+    const resolved = await fetchLiveWaVersion();
+    if (resolved.isLatest || !this.cachedVersion) {
+      this.cachedVersion = { resolved, fetchedAtMs: Date.now() };
+      return resolved;
+    }
+
+    console.warn(
+      '[WhatsApp] No se pudo consultar la última versión viva de WA Web; usando caché previa:',
+      this.cachedVersion.resolved.formatted
+    );
+    return this.cachedVersion.resolved;
+  }
+
+  /**
+   * Metadatos rápidos y sin bloqueo para /health.
+   */
+  getHealthMeta(): { baileysVersion: string; waVersion?: string; activeSessions: number } {
+    const activeTuple = this.versionOverride ?? this.cachedVersion?.resolved.version;
+    return {
+      baileysVersion: getInstalledBaileysVersion(),
+      waVersion: formatWaVersion(activeTuple),
+      activeSessions: this.sessions.size
+    };
   }
 
   // Inicia o recupera una sesión de WhatsApp para un proyecto (Tenant) sin duplicar sockets
@@ -184,10 +237,11 @@ export class WhatsAppAdapter implements IMessageProvider {
     }
 
     const { state, saveCreds, clearSession } = await usePostgresAuthState(tenantId);
-    const version = await this.resolveWaVersion();
+    const resolvedVersion = await this.resolveWaVersion();
+    const version = resolvedVersion.version;
 
     const sock = makeWASocket({
-      ...(version ? { version } : {}),
+      version,
       logger,
       printQRInTerminal: false,
       auth: {
@@ -212,6 +266,12 @@ export class WhatsAppAdapter implements IMessageProvider {
       socket: sock,
       status: 'CONNECTING',
       phoneNumber: existing?.phoneNumber,
+      waVersion: version,
+      versionSource: resolvedVersion.source,
+      versionUpdatedAt: new Date().toISOString(),
+      versionOutdated: existing?.versionOutdated ?? false,
+      lastDisconnectCode: existing?.lastDisconnectCode,
+      lastDisconnectReason: existing?.lastDisconnectReason,
       reconnectAttempts: existing?.reconnectAttempts || 0,
       reconnectAlertSent: existing?.reconnectAlertSent || false
     };
@@ -339,8 +399,14 @@ export class WhatsAppAdapter implements IMessageProvider {
           instanceState.pairingCode = undefined;
           instanceState.reconnectAttempts = 0;
           instanceState.reconnectAlertSent = false;
+          instanceState.versionOutdated = false;
+          instanceState.lastDisconnectCode = undefined;
+          instanceState.lastDisconnectReason = undefined;
+          instanceState.versionUpdatedAt = new Date().toISOString();
           instanceState.phoneNumber = sock.user?.id.split(':')[0];
-          console.log(`[WhatsApp:${tenantId}] Sesión CONECTADA (${instanceState.phoneNumber})`);
+          console.log(
+            `[WhatsApp:${tenantId}] Sesión CONECTADA (${instanceState.phoneNumber}, WA Web ${formatWaVersion(instanceState.waVersion) ?? '-'})`
+          );
           finish({ status: 'CONNECTED' });
         }
 
@@ -350,6 +416,20 @@ export class WhatsAppAdapter implements IMessageProvider {
             | undefined;
           const statusCode = disconnectErr?.output?.statusCode;
           const action = disconnectAction(statusCode);
+          const reasonLabel = disconnectReasonName(statusCode);
+          instanceState.lastDisconnectCode = statusCode;
+          instanceState.lastDisconnectReason = reasonLabel;
+
+          // Si WhatsApp Web rechaza la versión del cliente (405/426), invalidar caché para tomar la nueva en la reconexión
+          if (isVersionOutdatedCode(statusCode, disconnectErr?.message)) {
+            instanceState.versionOutdated = true;
+            this.cachedVersion = null;
+            this.versionOverride = null;
+            console.warn(
+              `[WhatsApp:${tenantId}] WhatsApp Web rechazó la versión ${formatWaVersion(instanceState.waVersion) ?? '-'} (code ${statusCode ?? '-'}). Caché invalidada para actualizar al reconectar.`
+            );
+          }
+
           let extraData = '';
           if (disconnectErr?.data !== undefined) {
             try {
@@ -360,7 +440,7 @@ export class WhatsAppAdapter implements IMessageProvider {
           }
           // Todo cierre queda en el registro con código, motivo y detalle de Baileys
           console.warn(
-            `[WhatsApp:${tenantId}] Conexión cerrada (code: ${statusCode ?? '-'}, ${disconnectReasonName(statusCode)}, registered=${Boolean(state.creds.registered)}): ${action}${
+            `[WhatsApp:${tenantId}] Conexión cerrada (code: ${statusCode ?? '-'}, ${reasonLabel}, registered=${Boolean(state.creds.registered)}): ${action}${
               disconnectErr?.message ? ` | ${disconnectErr.message}` : ''
             }${extraData}`
           );
@@ -450,6 +530,9 @@ export class WhatsAppAdapter implements IMessageProvider {
 
   // Restaura automáticamente todas las sesiones guardadas en PostgreSQL al arrancar
   async restoreAllSessions(): Promise<void> {
+    // Calentar caché de versión de WhatsApp Web antes de abrir los sockets
+    await this.resolveWaVersion().catch(() => {});
+
     const savedTenants = await prisma.sessionCreds.findMany({
       where: { channel: 'WHATSAPP', keyId: 'creds' },
       select: { tenantId: true }
@@ -463,7 +546,29 @@ export class WhatsAppAdapter implements IMessageProvider {
     }
   }
 
+  private buildVersionDetails(session?: InstanceSession): Record<string, unknown> {
+    const activeFmt = formatWaVersion(session?.waVersion);
+    const latestFmt = this.cachedVersion?.resolved.formatted;
+    const cmp = compareWaVersions(activeFmt, latestFmt);
+    const versionOutdated = Boolean(session?.versionOutdated || (cmp !== null && cmp < 0));
+
+    return {
+      waVersion: activeFmt,
+      latestWaVersion: latestFmt,
+      versionSource: session?.versionSource ?? this.cachedVersion?.resolved.source,
+      baileysVersion: getInstalledBaileysVersion(),
+      versionOutdated,
+      versionUpdatedAt: session?.versionUpdatedAt,
+      lastDisconnectCode: session?.lastDisconnectCode,
+      lastDisconnectReason: session?.lastDisconnectReason
+    };
+  }
+
   async getStatus(tenantId: string): Promise<{ status: string; details?: Record<string, unknown> }> {
+    if (!this.cachedVersion) {
+      void this.resolveWaVersion().catch(() => {});
+    }
+
     const session = this.sessions.get(tenantId);
     if (!session) {
       // Auto-recuperación: si hay credenciales en BD pero no sesión en memoria, iniciar reconexión
@@ -476,18 +581,158 @@ export class WhatsAppAdapter implements IMessageProvider {
           this.connectInstance(tenantId).catch((err) =>
             console.error(`[WhatsApp:${tenantId}] Error en auto-recuperación:`, err)
           );
-          return { status: 'CONNECTING' };
+          return { status: 'CONNECTING', details: this.buildVersionDetails() };
         }
       }
-      return { status: 'DISCONNECTED' };
+      return { status: 'DISCONNECTED', details: this.buildVersionDetails() };
     }
     return {
       status: session.status,
       details: {
         phoneNumber: session.phoneNumber,
         qrBase64: session.qrBase64,
-        pairingCode: session.pairingCode
+        pairingCode: session.pairingCode,
+        ...this.buildVersionDetails(session)
       }
+    };
+  }
+
+  /**
+   * Devuelve el estado detallado de versión de WhatsApp Web para un tenant,
+   * consultando opcionalmente la versión oficial en vivo.
+   */
+  async getVersionInfo(tenantId: string, forceRefresh = false): Promise<Record<string, unknown>> {
+    const latest = await this.resolveWaVersion(forceRefresh);
+    const session = this.sessions.get(tenantId);
+    const activeFmt = formatWaVersion(session?.waVersion);
+    const cmp = compareWaVersions(activeFmt, latest.formatted);
+    const versionOutdated = Boolean(session?.versionOutdated || (cmp !== null && cmp < 0));
+
+    return {
+      status: session?.status ?? 'DISCONNECTED',
+      phoneNumber: session?.phoneNumber,
+      waVersion: activeFmt,
+      latestWaVersion: latest.formatted,
+      versionSource: latest.source,
+      baileysVersion: getInstalledBaileysVersion(),
+      versionOutdated,
+      versionUpdatedAt: session?.versionUpdatedAt,
+      lastDisconnectCode: session?.lastDisconnectCode,
+      lastDisconnectReason: session?.lastDisconnectReason,
+      checkedAt: latest.fetchedAt
+    };
+  }
+
+  /**
+   * Actualiza la versión de WhatsApp Web sin borrar credenciales ni exigir nuevo QR:
+   * invalida caché, obtiene la última versión (o aplica la solicitada) y reconecta limpiamente.
+   */
+  async refreshVersion(
+    tenantId: string,
+    requestedVersion?: WAVersion | null
+  ): Promise<RefreshVersionResult> {
+    const existing = this.sessions.get(tenantId);
+    const previousVersion = formatWaVersion(existing?.waVersion);
+
+    this.cachedVersion = null;
+    let resolved: ResolvedWaVersion;
+    if (requestedVersion) {
+      this.versionOverride = requestedVersion;
+      resolved = {
+        version: requestedVersion,
+        formatted: formatWaVersion(requestedVersion)!,
+        source: 'override',
+        isLatest: true,
+        fetchedAt: new Date().toISOString()
+      };
+      this.cachedVersion = { resolved, fetchedAtMs: Date.now() };
+    } else {
+      this.versionOverride = null;
+      resolved = await this.resolveWaVersion(true);
+    }
+
+    const hasCreds = existing
+      ? true
+      : Boolean(
+          await prisma.sessionCreds.findUnique({
+            where: { tenantId_channel_keyId: { tenantId, channel: 'WHATSAPP', keyId: 'creds' } },
+            select: { keyId: true }
+          })
+        );
+
+    let finalStatus = existing?.status ?? 'DISCONNECTED';
+    if (hasCreds && !this.shuttingDown) {
+      const result = await this.connectInstance(tenantId, undefined, true);
+      finalStatus = result.status as InstanceSession['status'];
+    }
+
+    return {
+      status: finalStatus,
+      reconnected: hasCreds && !this.shuttingDown,
+      previousVersion,
+      waVersion: resolved.formatted,
+      latestWaVersion: resolved.formatted,
+      versionSource: resolved.source,
+      baileysVersion: getInstalledBaileysVersion(),
+      versionUpdatedAt: new Date().toISOString()
+    };
+  }
+
+  /**
+   * Actualiza la versión de WhatsApp Web para todos los proyectos activos en este servidor I-API.
+   */
+  async refreshAllVersions(requestedVersion?: WAVersion | null): Promise<{
+    waVersion: string;
+    versionSource: WaVersionSource;
+    baileysVersion: string;
+    refreshedCount: number;
+    tenants: Array<{ tenantId: string; status: string; previousVersion?: string }>;
+  }> {
+    this.cachedVersion = null;
+    let resolved: ResolvedWaVersion;
+    if (requestedVersion) {
+      this.versionOverride = requestedVersion;
+      resolved = {
+        version: requestedVersion,
+        formatted: formatWaVersion(requestedVersion)!,
+        source: 'override',
+        isLatest: true,
+        fetchedAt: new Date().toISOString()
+      };
+      this.cachedVersion = { resolved, fetchedAtMs: Date.now() };
+    } else {
+      this.versionOverride = null;
+      resolved = await this.resolveWaVersion(true);
+    }
+
+    const savedTenants = await prisma.sessionCreds.findMany({
+      where: { channel: 'WHATSAPP', keyId: 'creds' },
+      select: { tenantId: true }
+    });
+    const allIds = new Set<string>([
+      ...this.sessions.keys(),
+      ...savedTenants.map((t) => t.tenantId)
+    ]);
+
+    const tenants: Array<{ tenantId: string; status: string; previousVersion?: string }> = [];
+    for (const tenantId of allIds) {
+      const previousVersion = formatWaVersion(this.sessions.get(tenantId)?.waVersion);
+      try {
+        const res = await this.connectInstance(tenantId, undefined, true);
+        tenants.push({ tenantId, status: res.status, previousVersion });
+      } catch (err) {
+        console.error(`[WhatsApp:${tenantId}] Error refrescando versión:`, err);
+        tenants.push({ tenantId, status: 'ERROR', previousVersion });
+      }
+      await new Promise((r) => setTimeout(r, 250));
+    }
+
+    return {
+      waVersion: resolved.formatted,
+      versionSource: resolved.source,
+      baileysVersion: getInstalledBaileysVersion(),
+      refreshedCount: tenants.length,
+      tenants
     };
   }
 
