@@ -18,10 +18,10 @@ import {
   reconnectDelayMs
 } from './disconnect-policy.js';
 import {
-  compareWaVersions,
   fetchLiveWaVersion,
   formatWaVersion,
   getInstalledBaileysVersion,
+  isBreakingWaVersionChange,
   isVersionOutdatedCode,
   ResolvedWaVersion,
   WaVersionSource
@@ -549,8 +549,10 @@ export class WhatsAppAdapter implements IMessageProvider {
   private buildVersionDetails(session?: InstanceSession): Record<string, unknown> {
     const activeFmt = formatWaVersion(session?.waVersion);
     const latestFmt = this.cachedVersion?.resolved.formatted;
-    const cmp = compareWaVersions(activeFmt, latestFmt);
-    const versionOutdated = Boolean(session?.versionOutdated || (cmp !== null && cmp < 0));
+    // Solo marcar desactualizada si WhatsApp rechazó la sesión (405/426) o cambió major/minor de protocolo
+    const versionOutdated = Boolean(
+      session?.versionOutdated || isBreakingWaVersionChange(activeFmt, latestFmt)
+    );
 
     return {
       waVersion: activeFmt,
@@ -605,8 +607,9 @@ export class WhatsAppAdapter implements IMessageProvider {
     const latest = await this.resolveWaVersion(forceRefresh);
     const session = this.sessions.get(tenantId);
     const activeFmt = formatWaVersion(session?.waVersion);
-    const cmp = compareWaVersions(activeFmt, latest.formatted);
-    const versionOutdated = Boolean(session?.versionOutdated || (cmp !== null && cmp < 0));
+    const versionOutdated = Boolean(
+      session?.versionOutdated || isBreakingWaVersionChange(activeFmt, latest.formatted)
+    );
 
     return {
       status: session?.status ?? 'DISCONNECTED',

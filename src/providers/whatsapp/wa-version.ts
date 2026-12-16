@@ -74,7 +74,11 @@ export function formatWaVersion(version?: WAVersion | null): string | undefined 
 export function parseWaVersion(input: unknown): WAVersion | null {
   if (Array.isArray(input) && input.length === 3) {
     const nums = input.map((v) => (typeof v === 'number' ? v : Number(v)));
-    if (nums.every((n) => Number.isInteger(n) && n > 0) && nums[0] >= 2) {
+    if (
+      nums.every((n) => Number.isInteger(n) && n >= 0) &&
+      nums[0] >= 2 &&
+      nums[2] > 0
+    ) {
       return [nums[0], nums[1], nums[2]];
     }
     return null;
@@ -87,7 +91,7 @@ export function parseWaVersion(input: unknown): WAVersion | null {
     const major = Number(match[1]);
     const minor = Number(match[2]);
     const patch = Number(match[3]);
-    if (major >= 2 && minor > 0 && patch > 0) {
+    if (major >= 2 && minor >= 0 && patch > 0) {
       return [major, minor, patch];
     }
   }
@@ -111,6 +115,24 @@ export function compareWaVersions(
     if (va[i] > vb[i]) return 1;
   }
   return 0;
+}
+
+/**
+ * Determina si la diferencia entre versión activa y oficial corresponde a un
+ * cambio de rama/protocolo (major o minor, ej. 2.3000.x -> 2.3001.x o 3.x.x).
+ * Las compilaciones diarias de Meta solo incrementan el tercer número
+ * (client_revision) y NO impiden el envío de mensajes en sesiones conectadas.
+ */
+export function isBreakingWaVersionChange(
+  active?: WAVersion | string | null,
+  latest?: WAVersion | string | null
+): boolean {
+  const va = parseWaVersion(active);
+  const vb = parseWaVersion(latest);
+  if (!va || !vb) return false;
+  if (va[0] < vb[0]) return true;
+  if (va[0] === vb[0] && va[1] < vb[1]) return true;
+  return false;
 }
 
 /**
