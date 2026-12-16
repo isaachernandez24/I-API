@@ -5,6 +5,7 @@ import {
   fetchLiveWaVersion,
   formatWaVersion,
   getInstalledBaileysVersion,
+  isBreakingWaVersionChange,
   isVersionOutdatedCode,
   parseWaVersion
 } from '../../src/providers/whatsapp/wa-version.js';
@@ -25,6 +26,16 @@ test('formatWaVersion y compareWaVersions ordenan versiones correctamente', () =
   assert.equal(compareWaVersions('2.3000.1058830643', '2.3000.1058830643'), 0);
   assert.equal(compareWaVersions('2.3000.1059000000', '2.3000.1058830643'), 1);
   assert.equal(compareWaVersions('invalida', '2.3000.1058830643'), null);
+});
+
+test('isBreakingWaVersionChange ignora compilaciones menores diarias y solo marca cambios major/minor', () => {
+  // Compilaciones diarias de Meta (solo cambia el 3er segmento): NO bloquean el envío
+  assert.equal(isBreakingWaVersionChange('2.3000.1059376159', '2.3000.1059381131'), false);
+  assert.equal(isBreakingWaVersionChange('2.3000.1058830643', '2.3000.1059400149'), false);
+  // Cambio de rama minor o major: SÍ es cambio importante
+  assert.equal(isBreakingWaVersionChange('2.3000.1059376159', '2.3001.1000000000'), true);
+  assert.equal(isBreakingWaVersionChange('2.3000.1059376159', '3.0.1000000000'), true);
+  assert.equal(isBreakingWaVersionChange(undefined, '2.3000.1059381131'), false);
 });
 
 test('isVersionOutdatedCode detecta 405, 426 y mensajes de cliente desactualizado', () => {
